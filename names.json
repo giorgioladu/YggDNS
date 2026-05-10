@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "node_ipv6": "0201:9d54:...",
+  "published_at": "2026-04-05T10:00:00Z",
+  "names": [
+    {
+      "name": "pippo.ygg",
+      "ipv6": "0201:9d54:...",
+      "description": "Il mio Server",
+      "pow": {
+        "nonce":      "a3f9c2b1",
+        "difficulty": 22,
+        "hash":       "000003fa...",
+        "computed_at": "2026-04-05T09:59:00Z"
+      }
+    }
+  ]
+}

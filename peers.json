@@ -1,0 +1,14 @@
+{
+  "_comment": "Lista statica dei peer yggdns da interrogare per il consenso.",
+  "_note": "TODO: in futuro aggiungere discovery automatica via API Yggdrasil (/api su localhost:9001)",
+  "_note2": "Ogni peer deve girare un server DNS (porta 53) sull'indirizzo Yggdrasil indicato.",
+  "min_consensus": 2,
+  "peers": [
+    {
+      "name": "peer-eridu",
+      "ipv6": "201:b8f9:4dd1:8f09:1918:b663:d7cb:77d6",
+      "port": 53,
+      "enabled": true
+    }
+  ]
+}
