@@ -1,3 +1,4 @@
+// yggdns v1.03
 /*
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -41,6 +42,12 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+)
+
+const (
+	VERSION = "1.03"
+	AUTHOR  = "Enki"
+	YEAR    = "2026"
 )
 
 // ── regexp per i tre formati di indirizzo Yggdrasil ──────────────────────────
@@ -134,7 +141,7 @@ func main() {
 	listenPort  := flag.Int("p",               53,    "Porta UDP")
 	bypassNS    := flag.String("b",            "8.8.8.8",       "Bypass DNS per query non-Ygg (es. 8.8.8.8)")
 	timeout     := flag.Int("t",               5,        "Timeout query upstream (secondi)")
-	logFile     := flag.String("log",          "yggdns_log.txt",       "File di log (default: stderr)")
+	logFile     := flag.String("log",          "",       "File di log (default: stderr)")
 	cacheFile   := flag.String("cache",        "cache.db",       "Path database SQLite")
 	maxTTL      := flag.Int("max-ttl",         3600,     "TTL massimo in cache (secondi); 0 = usa TTL risposta")
 	minTTLsec   := flag.Int("min-ttl",         5,        "TTL minimo in cache (secondi); 0 = disabilitato")
@@ -144,7 +151,15 @@ func main() {
 	namesFile   := flag.String("names",        "",       "Path del file names.json locale da pubblicare")
 	publishPort := flag.Int("publish-port",    5555,     "Porta HTTP per pubblicare names.json e sync dai peer")
 	metricsAddr := flag.String("metrics-addr", "127.0.0.1:9153",  "Indirizzo HTTP per /metrics; vuoto = disabilitate")
+	showVersion := flag.Bool("v", false, "Mostra la versione ed esce")
+	flag.Usage = printUsage
 	flag.Parse()
+
+	if *showVersion {
+		fmt.Printf("yggdns v%s\n", VERSION)
+		return
+	}
+	printBanner()
 
 	// Logging
 	if *logFile != "" {
@@ -156,7 +171,7 @@ func main() {
 		log.SetOutput(f)
 	}
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
-	log.Println("=== yggdns DNS-proxy avviato (Go port) ===")
+	log.Println("=== yggdns DNS-proxy avviato [v ",VERSION," , by ",AUTHOR," (c) ",YEAR,"] ===" )
 
 	cfg := &config{
 		listenAddr: *listenAddr,
@@ -226,6 +241,12 @@ func main() {
 			cfg.timeout,
 		)
 
+		// ✓ NUOVO: Imposta il path al file peers.json per la persistenza
+		if *peersFile != "" {
+			cfg.consensus.SetPeersFile(*peersFile)
+			log.Printf("[consensus] Persistenza peer abilitata su %s", *peersFile)
+		}
+
 		// Carica peer statici nel motore
 		cfg.consensus.UpdatePeers(peerCfg.Peers)
 		// Assumiamo che l'API Yggdrasil sia su localhost:9001 (default)
@@ -242,7 +263,7 @@ func main() {
 		if cfg.cache == nil {
 			log.Fatal("[names] richiede -cache per funzionare")
 		}
-		nr, err := NewNameRegistry(cfg.cache.db, *namesFile, peerCfg, *publishPort)
+		nr, err := NewNameRegistry(cfg.cache.db, *namesFile, cfg.consensus.Peers, *publishPort)
 		if err != nil {
 			log.Fatalf("NameRegistry init: %v", err)
 		}
@@ -311,6 +332,22 @@ func handleQuery(pc net.PacketConn, clientAddr net.Addr, wire []byte, cfg *confi
 	qname := q.Name
 	qtype := dns.TypeToString[q.Qtype]
 	log.Printf("[query] %s %s", qname, qtype)
+
+	// ── STEP 0: nomi pubblicati da questo nodo (names.json locale) ───────────
+	if cfg.names != nil {
+		if res := cfg.names.ResolveLocal(qname); res != nil {
+			resp := new(dns.Msg)
+			resp.SetReply(msg) // per tipi diversi da AAAA: NOERROR senza record
+			if q.Qtype == dns.TypeAAAA {
+				resp = cfg.names.BuildResponse(msg, res)
+			}
+			if resp != nil {
+				log.Printf("[query] NOME LOCALE: %s → %s", qname, res.IPv6)
+				sendResponse(pc, clientAddr, resp)
+				return
+			}
+		}
+	}
 
 	// ── STEP 1: nome breve nel registry? ─────────────────────────────────────
 	// Controlla prima del formato Ygg standard: "pippo.ygg" non ha un
@@ -409,6 +446,19 @@ func handleQuery(pc net.PacketConn, clientAddr net.Addr, wire []byte, cfg *confi
 			cfg.metrics.RecordYggQuery(ygg.format, "ok", time.Since(start))
 		}
 
+	} else if strings.HasSuffix(strings.ToLower(qname), ".ygg.") {
+		// I nomi .ygg non escono mai verso il DNS esterno. Niente cache:
+		// il prossimo sync potrebbe far comparire il nome.
+		resp = new(dns.Msg)
+		resp.SetReply(msg)
+		// Nome presente nel registry ma tipo non AAAA: NOERROR, non NXDOMAIN.
+		known := q.Qtype != dns.TypeAAAA && cfg.names != nil && cfg.names.Resolve(qname) != nil
+		if !known {
+			resp.Rcode = dns.RcodeNameError
+		}
+		sendResponse(pc, clientAddr, resp)
+		return
+
 	} else if cfg.bypassNS != "" {
 		// ── STEP 4: bypass NS per query non-Ygg ──────────────────────────────
 		target := net.JoinHostPort(cfg.bypassNS, "53")
@@ -481,4 +531,3 @@ func sendResponse(pc net.PacketConn, addr net.Addr, msg *dns.Msg) {
 		log.Printf("[send] WriteTo: %v", err)
 	}
 }
-

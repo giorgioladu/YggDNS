@@ -1,3 +1,4 @@
+// yggdns v1.03
 /*
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -54,7 +55,7 @@ import (
 const (
 	PowDifficulty  = 28              // bit a zero richiesti
 	PowValidity    = 90 * 24 * time.Hour // durata massima del PoW
-	PowRenewBefore = 24 * time.Hour  // rimina se scade entro questo tempo
+	PowRenewBefore = 28 * time.Hour  // rimina se scade entro questo tempo
 )
 
 // ── struttura PoW (embeddata in NameEntry) ────────────────────────────────────
@@ -267,7 +268,6 @@ func LeadingZeroBits(hash [32]byte) int {
 }
 
 func normalizeName(s string) string {
-	s = s
 	// lowercase, rimuovi trailing dot
 	result := ""
 	for _, c := range s {

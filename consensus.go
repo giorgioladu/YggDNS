@@ -1,3 +1,4 @@
+// yggdns v1.03
 /*
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -25,9 +26,10 @@
 //   5. Discordanze tra gruppi → log anomalia
 //   6. TTL effettivo = base_ttl × log2(trust_score + 1)
 //
-// TODO: aggiungere discovery automatica dei peer via API Yggdrasil
-//       (GET http://localhost:9001/api — restituisce i peer connessi)
-//       da usare come fallback o integrazione alla lista statica.
+// PERSISTENZA PEER:
+//   - I peer che rispondono correttamente vengono tracciati
+//   - Periodicamente salvati in peers.json per il riavvio successivo
+//   - Al boot, i peer precedenti vengono caricati immediatamente
 
 package main
 
@@ -39,6 +41,7 @@ import (
 	"math"
 	"net"
 	"os"
+	"strconv"
 	"sync"
 	"time"
 	
@@ -61,6 +64,9 @@ type ConsensusEngine struct {
 	peers        []PeerEntry // Campo spostato qui per accesso diretto
 	minConsensus int
 	timeout      time.Duration
+	peersFile    string // Path al file peers.json per la persistenza
+	responsivePeers map[string]time.Time // Traccia peer che hanno risposto (IPv6:Port → timestamp)
+	peersMutex   sync.Mutex // Lock separato per responsivePeers
 }
 
 // PeerEntry descrive un singolo peer yggdns.
@@ -117,10 +123,16 @@ type peerResponse struct {
 // ── motore di consenso ────────────────────────────────────────────────────────
 func NewConsensusEngine(minConsensus int, timeout time.Duration) *ConsensusEngine {
 	return &ConsensusEngine{
-		peers:        []PeerEntry{}, // Inizialmente vuota per la discovery
-		minConsensus: minConsensus,
-		timeout:      timeout,
+		peers:           []PeerEntry{},
+		minConsensus:    minConsensus,
+		timeout:         timeout,
+		responsivePeers: make(map[string]time.Time),
 	}
+}
+
+// SetPeersFile imposta il path al file peers.json per la persistenza
+func (e *ConsensusEngine) SetPeersFile(path string) {
+	e.peersFile = path
 }
 
 // ConsensusResult è il risultato della risoluzione con consenso.
@@ -144,7 +156,7 @@ func (e *ConsensusEngine) Resolve(req *dns.Msg) *ConsensusResult {
 		return nil
 	}
     
-	responses := e.fanOut(req)
+	responses := e.fanOut(req, currentPeers)
 
 	// Filtra: ignoriamo NXDOMAIN, errori e timeout.
 	// Ragione: un peer senza quella zona configurata o un attaccante
@@ -164,6 +176,9 @@ func (e *ConsensusEngine) Resolve(req *dns.Msg) *ConsensusResult {
 			continue
 		}
 		valid = append(valid, r)
+		
+		// ✓ TRACCIA peer responsivo
+		e.trackResponsivePeer(r.peer)
 	}
 
 	if len(valid) == 0 {
@@ -206,13 +221,20 @@ func (e *ConsensusEngine) Resolve(req *dns.Msg) *ConsensusResult {
 	}
 }
 
+// Peers restituisce una copia della lista corrente (statici + scoperti).
+func (e *ConsensusEngine) Peers() []PeerEntry {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return append([]PeerEntry(nil), e.peers...)
+}
+
 // fanOut invia la query a tutti i peer in parallelo e raccoglie le risposte.
-func (e *ConsensusEngine) fanOut(req *dns.Msg) []peerResponse {
+func (e *ConsensusEngine) fanOut(req *dns.Msg, peers []PeerEntry) []peerResponse {
 	var mu sync.Mutex
 	var wg sync.WaitGroup
-	results := make([]peerResponse, 0, len(e.peers))
+	results := make([]peerResponse, 0, len(peers))
 
-	for _, peer := range e.peers {
+	for _, peer := range peers {
 		wg.Add(1)
 		go func(p PeerEntry) {
 			defer wg.Done()
@@ -250,6 +272,14 @@ func (e *ConsensusEngine) queryPeer(req *dns.Msg, peer PeerEntry) peerResponse {
 	}
 }
 
+// trackResponsivePeer registra un peer che ha risposto correttamente
+func (e *ConsensusEngine) trackResponsivePeer(peer PeerEntry) {
+	key := net.JoinHostPort(peer.IPv6, strconv.Itoa(peer.Port))
+	e.peersMutex.Lock()
+	e.responsivePeers[key] = time.Now()
+	e.peersMutex.Unlock()
+}
+
 /// UpdatePeers integra peer statici + dinamici
 func (e *ConsensusEngine) UpdatePeers(newPeers []PeerEntry) {
 	e.mu.Lock()
@@ -260,7 +290,7 @@ func (e *ConsensusEngine) UpdatePeers(newPeers []PeerEntry) {
 	// Mantieni peer esistenti
 	for _, p := range e.peers {
 
-		key := fmt.Sprintf("%s:%d", p.IPv6, p.Port)
+		key := net.JoinHostPort(p.IPv6, strconv.Itoa(p.Port))
 
 		peerMap[key] = p
 	}
@@ -273,7 +303,7 @@ func (e *ConsensusEngine) UpdatePeers(newPeers []PeerEntry) {
 			continue
 		}
 
-		key := fmt.Sprintf("%s:%d", p.IPv6, p.Port)
+		key := net.JoinHostPort(p.IPv6, strconv.Itoa(p.Port))
 
 		// preserva Enabled se già presente
 		if existing, ok := peerMap[key]; ok {
@@ -316,6 +346,9 @@ func (e *ConsensusEngine) StartDiscovery(apiAddr string, interval time.Duration)
     ticker := time.NewTicker(interval)
     // Eseguiamo un primo fetch immediato
     e.refreshPeers(apiAddr)
+
+    // Avvia persistence periodica dei peer responsivi
+    go e.StartPersistenceTicker(30 * time.Second)
 
     go func() {
         for range ticker.C {
@@ -389,6 +422,108 @@ func (e *ConsensusEngine) refreshPeers(socketPath string) {
 	e.UpdatePeers(newPeers)
 
 	log.Printf("[discovery] Peer aggiornati via Unix Socket: %d vicini diretti trovati", len(newPeers))
+}
+
+// ── Persistenza peer responsivi ───────────────────────────────────────────────
+
+// StartPersistenceTicker avvia il salvataggio periodico dei peer responsivi
+func (e *ConsensusEngine) StartPersistenceTicker(interval time.Duration) {
+	if e.peersFile == "" {
+		return // Se peersFile non è impostato, salta
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for range ticker.C {
+		if err := e.persistResponsivePeers(); err != nil {
+			log.Printf("[persistence] Errore salvataggio peer responsivi: %v", err)
+		}
+	}
+}
+
+// persistResponsivePeers salva i peer che hanno risposto in peers.json
+func (e *ConsensusEngine) persistResponsivePeers() error {
+	if e.peersFile == "" {
+		return nil
+	}
+
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+
+	e.peersMutex.Lock()
+	defer e.peersMutex.Unlock()
+
+	// Se nessun peer responsivo, non scrivere
+	if len(e.responsivePeers) == 0 {
+		return nil
+	}
+
+	// Merge: mantieni i peer existing, aggiungi i responsivi
+	peerMap := make(map[string]PeerEntry)
+
+	// Carica peer esistenti (già in memoria)
+	for _, p := range e.peers {
+		key := net.JoinHostPort(p.IPv6, strconv.Itoa(p.Port))
+		peerMap[key] = p
+	}
+
+	// Aggiungi/aggiorna i peer responsivi
+	for keyStr := range e.responsivePeers {
+		// Parsifica IPv6:Port
+		ipv6, portStr, err := net.SplitHostPort(keyStr)
+		if err != nil {
+			continue
+		}
+		port, err := strconv.Atoi(portStr)
+		if err != nil {
+			continue
+		}
+
+		// Se già presente, aggiorna il timestamp ma mantieni la configurazione
+		if existing, ok := peerMap[keyStr]; ok {
+			existing.Enabled = true
+			peerMap[keyStr] = existing
+		} else {
+			// Nuovo peer responsivo
+			peerMap[keyStr] = PeerEntry{
+				Name:    fmt.Sprintf("discovered-%s", ipv6[:8]),
+				IPv6:    ipv6,
+				Port:    port,
+				Enabled: true,
+			}
+			log.Printf("[persistence] Nuovo peer responsivo scoperto: %s", keyStr)
+		}
+	}
+
+	// Costruisci la PeerConfig da salvare
+	cfg := &PeerConfig{
+		MinConsensus: e.minConsensus,
+		Peers:        make([]PeerEntry, 0, len(peerMap)),
+	}
+
+	for _, p := range peerMap {
+		cfg.Peers = append(cfg.Peers, p)
+	}
+
+	// Serializza a JSON
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshaling: %w", err)
+	}
+
+	// Scrivi atomicamente (temp + rename)
+	tmpFile := e.peersFile + ".tmp"
+	if err := os.WriteFile(tmpFile, data, 0644); err != nil {
+		return fmt.Errorf("write temp: %w", err)
+	}
+
+	if err := os.Rename(tmpFile, e.peersFile); err != nil {
+		os.Remove(tmpFile)
+		return fmt.Errorf("rename: %w", err)
+	}
+
+	log.Printf("[persistence] Salvati %d peer in %s", len(cfg.Peers), e.peersFile)
+	return nil
 }
 
 // ── TTL con trust ─────────────────────────────────────────────────────────────
@@ -486,5 +621,3 @@ func (e *ConsensusEngine) FetchYggdrasilPeers(apiAddr string) ([]PeerEntry, erro
 	}
 	return discovered, nil
 }
-
-

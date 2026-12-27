@@ -1,3 +1,4 @@
+// yggdns v1.03
 /*
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -37,6 +38,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"math/rand"
 	"net"
@@ -73,14 +75,14 @@ type NameEntry struct {
 type NameRegistry struct {
 	db          *sql.DB
 	localNames  string        // path del file names.json locale (vuoto = non pubblicare)
-	peers       *PeerConfig
+	peers       func() []PeerEntry // lista aggiornata (statici + scoperti)
 	syncEvery   time.Duration // intervallo base di sync (default 30min)
 	httpClient  *http.Client
 	httpPort    int           // porta del server HTTP di pubblicazione
 }
 
 // NewNameRegistry inizializza il registry e crea la tabella se non esiste.
-func NewNameRegistry(db *sql.DB, localNames string, peers *PeerConfig, httpPort int) (*NameRegistry, error) {
+func NewNameRegistry(db *sql.DB, localNames string, peers func() []PeerEntry, httpPort int) (*NameRegistry, error) {
 	if err := createNameSchema(db); err != nil {
 		return nil, fmt.Errorf("name_registry schema: %w", err)
 	}
@@ -109,12 +111,8 @@ func NewNameRegistry(db *sql.DB, localNames string, peers *PeerConfig, httpPort 
 		go r.serveHTTP()
 	}
 
-	// Avvia il sync periodico dai peer (solo se abbiamo peer configurati).
-	if peers != nil && len(peers.Peers) > 0 {
-		go r.syncLoop()
-	} else {
-		log.Println("[names] nessun peer configurato — sync disabilitato")
-	}
+	// Il sync parte sempre: i peer possono essere scoperti dopo l'avvio.
+	go r.syncLoop()
 
 	return r, nil
 }
@@ -136,6 +134,30 @@ func createNameSchema(db *sql.DB) error {
 		CREATE INDEX IF NOT EXISTS idx_name_expires  ON name_registry(expires_at);
 	`)
 	return err
+}
+
+// ResolveLocal cerca il nome nel names.json di questo nodo.
+func (r *NameRegistry) ResolveLocal(qname string) *NameResult {
+	if r.localNames == "" {
+		return nil
+	}
+	data, err := os.ReadFile(r.localNames)
+	if err != nil {
+		log.Printf("[names] lettura %s: %v", r.localNames, err)
+		return nil
+	}
+	var nf NamesFile
+	if err := json.Unmarshal(data, &nf); err != nil {
+		log.Printf("[names] parse %s: %v", r.localNames, err)
+		return nil
+	}
+	want := strings.TrimSuffix(dns.CanonicalName(qname), ".")
+	for _, e := range nf.Names {
+		if strings.EqualFold(strings.TrimSuffix(e.Name, "."), want) {
+			return &NameResult{IPv6: e.IPv6, TrustScore: 1}
+		}
+	}
+	return nil
 }
 
 // ── risoluzione nomi ─────────────────────────────────────────────────────────
@@ -243,8 +265,13 @@ func (r *NameRegistry) syncLoop() {
 }
 
 func (r *NameRegistry) syncAllPeers() {
-	log.Printf("[names] sync da %d peer...", len(r.peers.Peers))
-	for _, peer := range r.peers.Peers {
+	// Elimina le mappature scadute, così non bloccano quelle nuove.
+	if _, err := r.db.Exec(`DELETE FROM name_registry WHERE expires_at <= ?`, time.Now().Unix()); err != nil {
+		log.Printf("[names] pulizia: %v", err)
+	}
+	peers := r.peers()
+	log.Printf("[names] sync da %d peer...", len(peers))
+	for _, peer := range peers {
 		go r.syncFromPeer(peer)
 	}
 }
@@ -276,7 +303,7 @@ func (r *NameRegistry) syncFromPeer(peer PeerEntry) {
 	}
 
 	var nf NamesFile
-	if err := json.NewDecoder(resp.Body).Decode(&nf); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&nf); err != nil {
 		log.Printf("[names] peer %s: JSON decode error: %v", peer.Name, err)
 		return
 	}
@@ -338,42 +365,21 @@ func (r *NameRegistry) processEntry(peer PeerEntry, entry NameEntry) {
 	//   A. Il nome non esiste -> viene creato con trust 1
 	//   B. Il nome esiste e l'IP è uguale -> aumenta il trust e aggiorna la data
 	//   C. Il nome esiste ma l'IP è diverso -> aumenta il contatore conflitti (vince la maggioranza)
+	// Lo stesso peer rinnova la scadenza ma non vota due volte.
 	const query = `
-		INSERT INTO name_registry (
-			name, ipv6, trust_score, confirmed_by, conflicts, 
-			description, first_seen, updated_at, expires_at
-		) VALUES (?, ?, 1, ?, 0, ?, ?, ?, ?)
+		INSERT INTO name_registry (name, ipv6, trust_score, confirmed_by, conflicts,
+			description, first_seen, updated_at, expires_at)
+		VALUES (?1, ?2, 1, json_array(?3), 0, ?4, ?5, ?5, ?6)
 		ON CONFLICT(name) DO UPDATE SET
-			-- Aumenta trust solo se l'IP inviato dal peer coincide con quello in DB
-			trust_score = CASE 
-				WHEN name_registry.ipv6 = excluded.ipv6 THEN name_registry.trust_score + 1 
-				ELSE name_registry.trust_score 
-			END,
-			-- Aumenta conflitti se l'IP è diverso
-			conflicts = CASE 
-				WHEN name_registry.ipv6 != excluded.ipv6 THEN name_registry.conflicts + 1 
-				ELSE name_registry.conflicts 
-			END,
-			-- Aggiorna la descrizione e le scadenze se l'IP è quello "ufficiale"
-			description = CASE WHEN name_registry.ipv6 = excluded.ipv6 THEN excluded.description ELSE name_registry.description END,
-			updated_at = excluded.updated_at,
-			expires_at = excluded.expires_at,
-			-- Aggiunge il peer alla lista votanti (JSON) se non è già presente
-			confirmed_by = CASE 
-				WHEN name_registry.confirmed_by NOT LIKE '%' || ? || '%' 
-				THEN json_insert(name_registry.confirmed_by, '$[#]', ?)
-				ELSE name_registry.confirmed_by 
-			END
-		WHERE (name_registry.confirmed_by NOT LIKE '%' || ? || '%');
-	`
+			trust_score  = trust_score + (ipv6 = excluded.ipv6 AND instr(confirmed_by, ?3) = 0),
+			conflicts    = conflicts + (ipv6 != excluded.ipv6),
+			confirmed_by = CASE WHEN ipv6 = excluded.ipv6 AND instr(confirmed_by, ?3) = 0
+				THEN json_insert(confirmed_by, '$[#]', ?3) ELSE confirmed_by END,
+			description  = CASE WHEN ipv6 = excluded.ipv6 THEN excluded.description ELSE description END,
+			updated_at   = excluded.updated_at,
+			expires_at   = CASE WHEN ipv6 = excluded.ipv6 THEN excluded.expires_at ELSE expires_at END`
 
-	confirmedByJSON, _ := json.Marshal([]string{peer.IPv6})
-
-	_, err := r.db.Exec(query, 
-		name, entry.IPv6, string(confirmedByJSON), entry.Description, now, now, expiresAt,
-		peer.IPv6, peer.IPv6, // Parametri per il CASE del confirmed_by
-		peer.IPv6,             // Parametro per la clausola WHERE finale
-	)
+	_, err := r.db.Exec(query, name, entry.IPv6, peer.IPv6, entry.Description, now, expiresAt)
 
 	if err != nil {
 		log.Printf("[names] errore database per %s: %v", name, err)
